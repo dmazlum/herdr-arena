@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, realpathSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupMembers } from "../mods/arena/lib/cleanup.js";
@@ -87,19 +87,139 @@ test("helpers created while a tab closes are discovered through finished parents
 
 test("an unrelated local terminal inside the checkout also prevents removal", async (t) => {
   const f = await fixture(t);
-  f.setRecords([f.root, { address: "t-dev", state: "live", parent: null, cwd: "/outside", foreground: { cwd: `${f.lane}/src` } }]);
+  mkdirSync(join(f.lane, "src"));
+  f.setRecords([f.root, { address: "t-dev", state: "live", parent: null, cwd: f.repo, foreground: { cwd: `${f.lane}/src` } }]);
   assert.match((await f.clean())[0].error, /t-dev/);
   assert.equal(existsSync(f.lane), true);
 });
 
 test("a similarly named checkout or a remote folder does not block a local lane", async (t) => {
   const f = await fixture(t);
+  mkdirSync(`${f.lane}-other`);
   f.setRecords([f.root,
     { address: "t-other", state: "live", cwd: `${f.lane}-other` },
     { address: "server/t7", state: "live", cwd: f.lane },
   ]);
   assert.deepEqual(await f.clean(), []);
   assert.equal(existsSync(f.lane), false);
+});
+
+test("dot segments in a saved worktree path cannot hide an unrelated live terminal", async (t) => {
+  const f = await fixture(t);
+  f.member.worktree = `${f.repo}/../lane`;
+  f.setRecords([f.root, { address: "t-dev", state: "live", cwd: realpathSync(f.lane) }]);
+  const failures = await f.clean();
+  assert.equal(failures.length, 1);
+  assert.match(failures[0].error, /t-dev/);
+  assert.equal(readFileSync(join(f.lane, "answer.txt"), "utf8"), "recover this\n");
+  assert.equal(f.forgotten(), false);
+  assert.equal(await f.git(["for-each-ref", "--format=%(refname)", "refs/herdr-arena"]), "");
+});
+
+test("a symlinked worktree root cannot hide a terminal using its physical checkout", async (t) => {
+  const f = await fixture(t);
+  const alias = join(f.dir, "linked trees");
+  symlinkSync(f.dir, alias);
+  f.member.worktree = `${alias}/lane`;
+  mkdirSync(join(f.lane, "src"));
+  f.setRecords([f.root, { address: "t-dev", state: "live", cwd: `${realpathSync(f.lane)}/src` }]);
+  const failures = await f.clean();
+  assert.equal(failures.length, 1);
+  assert.match(failures[0].error, /t-dev/);
+  assert.equal(existsSync(f.lane), true);
+  assert.equal(f.forgotten(), false);
+});
+
+test("terminal starting and foreground directories are resolved through symlinks and dot segments", async (t) => {
+  for (const foreground of [false, true]) await t.test(foreground ? "foreground cwd" : "starting cwd", async (t) => {
+    const f = await fixture(t);
+    const alias = join(f.dir, "linked checkout");
+    symlinkSync(f.lane, alias);
+    mkdirSync(join(f.lane, "src"));
+    const path = `${alias}/src/..`;
+    f.setRecords([f.root, { address: "t-dev", state: "live", cwd: foreground ? f.repo : path,
+      ...(foreground ? { foreground: { cwd: path } } : {}) }]);
+    const failures = await f.clean();
+    assert.equal(failures.length, 1);
+    assert.match(failures[0].error, /t-dev/);
+    assert.equal(existsSync(f.lane), true);
+  });
+});
+
+test("a parent segment after a symlink follows the symlink's physical parent", async (t) => {
+  const f = await fixture(t);
+  mkdirSync(join(f.lane, "src"));
+  mkdirSync(join(f.dir, "links"));
+  const alias = join(f.dir, "links", "jump");
+  symlinkSync(join(f.lane, "src"), alias);
+  f.setRecords([f.root, { address: "t-dev", state: "live", cwd: `${alias}/..` }]);
+  const failures = await f.clean();
+  assert.equal(failures.length, 1);
+  assert.match(failures[0].error, /t-dev/);
+  assert.equal(existsSync(f.lane), true);
+});
+
+test("a symlink inside a checkout that points outside does not block cleanup", async (t) => {
+  const f = await fixture(t);
+  const alias = join(f.lane, "outside");
+  symlinkSync(f.repo, alias);
+  f.setRecords([f.root, { address: "t-other", state: "live", cwd: alias }]);
+  assert.deepEqual(await f.clean(), []);
+  assert.equal(existsSync(f.lane), false);
+  assert.equal(existsSync(f.repo), true);
+});
+
+test("unverifiable physical paths preserve the checkout before closing any tab", async (t) => {
+  const f = await fixture(t);
+  f.setRecords([f.root, { address: "t-other", state: "live", cwd: f.repo }]);
+  const runner = (command, args, options) => command === "sh"
+    ? { code: 1, stdout: "", stderr: "cannot resolve directory" } : exec(command, args, options);
+  const failures = await f.clean(runner);
+  assert.equal(failures.length, 1);
+  assert.match(failures[0].error, /resolve|verify/i);
+  assert.deepEqual(f.closed, []);
+  assert.equal(existsSync(f.lane), true);
+  assert.equal(f.forgotten(), false);
+});
+
+test("an unreadable live terminal directory cannot prove a checkout is unused", async (t) => {
+  const f = await fixture(t);
+  f.setRecords([f.root, { address: "t-other", state: "live", cwd: `${f.dir}/unreadable` }]);
+  const failures = await f.clean();
+  assert.equal(failures.length, 1);
+  assert.match(failures[0].error, /Could not resolve directory/);
+  assert.deepEqual(f.closed, []);
+  assert.equal(existsSync(f.lane), true);
+});
+
+test("physical paths are checked again if a symlink changes during snapshotting", async (t) => {
+  const f = await fixture(t);
+  const alias = join(f.dir, "terminal directory");
+  symlinkSync(f.repo, alias);
+  f.setRecords([f.root, { address: "t-other", state: "live", cwd: alias }]);
+  const runner = async (command, args, options) => {
+    const result = await exec(command, args, options);
+    if (command === "git" && args[0] === "update-ref") {
+      unlinkSync(alias);
+      symlinkSync(f.lane, alias);
+    }
+    return result;
+  };
+  const failures = await f.clean(runner);
+  assert.equal(failures.length, 1);
+  assert.match(failures[0].error, /t-other/);
+  assert.equal(existsSync(f.lane), true);
+  assert.equal(f.forgotten(), false);
+});
+
+test("a worktree already deleted can still be pruned without deleting its branch", async (t) => {
+  const f = await fixture(t);
+  f.root.state = "finished";
+  rmSync(f.lane, { recursive: true, force: true });
+  assert.deepEqual(await f.clean(), []);
+  assert.equal(f.forgotten(), true);
+  assert.equal(await G.branchExists(exec, f.r.repo, f.member.branch), true);
+  assert.doesNotMatch(await f.git(["worktree", "list"]), /\/lane\b/);
 });
 
 test("failed and incomplete inventories never close tabs or remove worktrees", async (t) => {

@@ -130,7 +130,9 @@ work is saved to git refs before their worktrees go.
   Descendants are checked again after closing, including helpers with `--outlive-parent`;
   their ids are kept on the member for retries after a parent disappears. A live local
   terminal whose starting or foreground cwd is in the checkout also blocks removal.
-  An unreadable inventory leaves the checkout in place. Arena never kills surviving
+  Both cwd and checkout paths are resolved on disk before comparison, including symlinks
+  and `..`, and resolved again with each inventory. An unreadable inventory or an
+  unverifiable directory leaves the checkout in place. Arena never kills surviving
   helpers; the notice lists them so the person can stop them and retry.
   Then, one by one, an ended lane's worktree is saved
   (`commit-tree` of that tree onto its HEAD, at `refs/herdr-arena/runs/<run>/<lane>/

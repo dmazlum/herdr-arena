@@ -14,27 +14,53 @@ async function inventory(hc) {
   return list.terminals;
 }
 
-const inFolder = (path, folder) => {
-  if (typeof path !== "string") return false;
-  const p = path.replace(/\\/g, "/").replace(/\/+$/, "");
-  const dir = folder.replace(/\\/g, "/").replace(/\/+$/, "");
-  return p === dir || p.startsWith(`${dir}/`);
-};
+/** Resolve on disk, preserving the physical meaning of symlink/.. combinations. */
+async function physicalDirectory(exec, path) {
+  try {
+    // cwd is passed separately: directory names never become shell code.
+    const got = await exec("sh", ["-c", "pwd -P"], { cwd: path });
+    if (got.code === 0 && typeof got.stdout === "string") {
+      const directory = got.stdout.replace(/\r?\n$/, "");
+      if (directory.startsWith("/")) return directory;
+    }
+  } catch { /* An unreadable path cannot prove that a checkout is unused. */ }
+  throw new Error(`Could not resolve directory ${path}; its worktree was left as it was.`);
+}
+
+// Both arguments have already been resolved on disk.
+const inFolder = (path, folder) => path === folder || path.startsWith(folder.endsWith("/") ? folder : `${folder}/`);
 
 /** Remember ancestry even when a finished parent has been removed from the core. */
-function family(member, records, known) {
+async function family(exec, member, records, known, resolve) {
   const addresses = new Set(known ?? member.cleanupTerminals ?? []);
   if (member.terminal) addresses.add(member.terminal);
+  const descendants = () => {
+    let size;
+    do {
+      size = addresses.size;
+      for (const t of records) if (addresses.has(t.parent)) addresses.add(t.address);
+    } while (addresses.size !== size);
+  };
+  descendants();
   // A dev server or a terminal opened by hand can use the checkout too.
-  for (const t of records) {
-    if (member.worktree && !t.address.includes("/") && t.state === "live"
-      && (inFolder(t.cwd, member.worktree) || inFolder(t.foreground?.cwd, member.worktree))) addresses.add(t.address);
+  if (member.worktree) {
+    let folder;
+    try { folder = await resolve(member.worktree); }
+    catch (error) {
+      // A deleted checkout has no directory to remove: it can still be pruned.
+      if ((await exec("test", ["-d", member.worktree])).code !== 1) throw error;
+    }
+    if (folder) for (const t of records) {
+      if (t.address.includes("/") || t.state !== "live" || addresses.has(t.address)) continue;
+      for (const path of [t.cwd, t.foreground?.cwd]) {
+        if (typeof path === "string" && path && inFolder(await resolve(path), folder)) {
+          addresses.add(t.address);
+          break;
+        }
+      }
+    }
   }
-  let size;
-  do {
-    size = addresses.size;
-    for (const t of records) if (addresses.has(t.parent)) addresses.add(t.address);
-  } while (addresses.size !== size);
+  descendants();
   return [...addresses];
 }
 
@@ -47,8 +73,15 @@ export async function cleanupMembers(exec, hc, r, members, { close, remember, fo
   const failures = [], families = new Map();
   const refresh = async () => {
     const records = await inventory(hc);
+    // Share resolutions within this inventory only; symlinks may change before
+    // the next check, especially while a slow snapshot is being written.
+    const directories = new Map();
+    const resolve = (path) => {
+      if (!directories.has(path)) directories.set(path, physicalDirectory(exec, path));
+      return directories.get(path);
+    };
     for (const member of members) {
-      const ids = family(member, records, families.get(member.id));
+      const ids = await family(exec, member, records, families.get(member.id), resolve);
       if (JSON.stringify(ids) !== JSON.stringify(families.get(member.id))) remember(member, ids);
       families.set(member.id, ids);
     }
