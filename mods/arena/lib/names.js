@@ -67,7 +67,7 @@ export function laneBranch(slug, member) {
 }
 
 /** Where a lane's checkout goes, next to Herdr's own worktrees. */
-export const worktreePath = (root, repoName, branch) => `${root}/${repoName}/${branch.replace(/\//g, "-")}`;
+export const worktreePath = (root, repoName, branch) => `${root.replace(/\/+$/, "")}/${repoName}/${branch.replace(/\//g, "-")}`;
 
 /** Splits a typed command like a shell would, for quotes and backslashes. */
 export function splitCommand(text) {
@@ -94,12 +94,25 @@ export function splitCommand(text) {
  */
 const PROMPT_FLAGS = { opencode: "--prompt" };
 
+/** Every Codex lane needs its own process, including custom commands and saved choices. */
+export function isolatedAgentArgv(argv) {
+  const bin = String(argv[0] ?? "").replace(/\\/g, "/").split("/").pop().replace(/\.exe$/i, "");
+  if (bin !== "codex") return argv;
+  const end = argv.indexOf("--");
+  const flags = argv.slice(1, end < 0 ? undefined : end);
+  if (flags.some((arg) => arg === "--daemon" || arg === "--daemon=true" || arg === "--no-daemon=false")) {
+    throw new Error("Arena runs Codex with --no-daemon. Remove the daemon option from its command.");
+  }
+  return flags.includes("--no-daemon") ? argv : [argv[0], "--no-daemon", ...argv.slice(1)];
+}
+
 /**
  * How a lane's agent gets its task: `{ argv, task }` for `tab.new`. Herdr
  * appends `task` as the last argument, which most agents read as their first
  * message; the ones in PROMPT_FLAGS get it in argv with their flag instead.
  */
 export function agentWithTask(agentArgv, task) {
+  agentArgv = isolatedAgentArgv(agentArgv);
   const flag = PROMPT_FLAGS[String(agentArgv[0] ?? "").split("/").pop()];
   if (!flag || !task || agentArgv.includes(flag)) return { argv: agentArgv, task };
   return { argv: [...agentArgv, flag, task], task: undefined };

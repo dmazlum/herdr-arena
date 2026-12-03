@@ -31,6 +31,20 @@ before(() => {
 });
 after(() => rmSync(dir, { recursive: true, force: true }));
 
+test("git gives large worktree and snapshot operations ten minutes, including throwaway indexes", async () => {
+  const options = [];
+  const capture = async (command, args, opts) => {
+    options.push({ command, args, opts });
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await G.git(capture, "/repo", ["worktree", "add", "/lane", "HEAD"]);
+  await G.git(capture, "/lane", ["add", "-A"], ["GIT_INDEX_FILE=/tmp/index"]);
+  assert.deepEqual(options.map(({ command, opts }) => [command, opts]), [
+    ["git", { cwd: "/repo", timeout: 600_000 }],
+    ["env", { cwd: "/lane", timeout: 600_000 }],
+  ]);
+});
+
 test("a lane's changes count untracked files and leave the real index alone", async () => {
   const info = await G.repoOf(exec, repo);
   const wt = join(dir, "lane");

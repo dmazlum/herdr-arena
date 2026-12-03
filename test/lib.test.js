@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolveLaneStatus, isSettled, formatDuration, shellIsBack, laneSig, needsRead, readSettled, READ_RETRIES, READ_RETRY_MS } from "../mods/arena/lib/status.js";
-import { slugify, titleFromPrompt, laneLabel, nextIndex, nextMemberId, laneBranch, worktreePath, splitCommand, laneArgv, agentWithTask, activeAfterRemoval } from "../mods/arena/lib/names.js";
+import { slugify, titleFromPrompt, laneLabel, nextIndex, nextMemberId, laneBranch, worktreePath, splitCommand, laneArgv, agentWithTask, isolatedAgentArgv, activeAfterRemoval } from "../mods/arena/lib/names.js";
 import { fusionModeFor, mightInlineDiffs, diffsFit, utf8Length, answersPrompt, codePrompt, codeInstructions } from "../mods/arena/lib/fusion.js";
 import { lastAnswer, screenTail, claudeProjectDir, codexLastAnswer, codexSessionMeta, opencodeSessionFor, opencodeLastAnswer } from "../mods/arena/lib/transcript.js";
 import { parseNumstat } from "../mods/arena/lib/git.js";
+import { worktreeRoot } from "../mods/arena/lib/config.js";
 
 const live = (extra = {}) => ({ state: "live", turn: 1, ...extra });
 
@@ -117,6 +118,24 @@ test("branches and checkouts", () => {
   assert.equal(worktreePath("/h/.herdr/worktrees", "app", branch), "/h/.herdr/worktrees/app/arena-fix-login-ab12-claude-haiku-2-b");
 });
 
+test("worktrees follow Herdr's preference, expanding home and preserving filesystem roots", () => {
+  const root = (directory, home = "/Users/me") => worktreeRoot(JSON.stringify({ worktrees: { directory } }), home);
+  assert.equal(worktreeRoot(null, "/Users/me"), "/Users/me/.herdr/worktrees");
+  assert.equal(worktreeRoot("{}", "/Users/me"), "/Users/me/.herdr/worktrees");
+  assert.equal(root("~/checkouts///"), "/Users/me/checkouts");
+  assert.equal(root("/Volumes/Work Trees/"), "/Volumes/Work Trees");
+  assert.equal(root("~"), "/Users/me");
+  assert.equal(root("/"), "/");
+  assert.equal(root("C:\\"), "C:/");
+  assert.equal(root("~/checkouts", "C:\\Users\\me"), "C:/Users/me/checkouts");
+  assert.equal(worktreePath(root("/"), "app", "arena/a"), "/app/arena-a");
+  assert.equal(worktreePath(root("C:/"), "app", "arena/a"), "C:/app/arena-a");
+  for (const directory of ["", "  ", "relative/path", "~someone/checkouts", 42]) {
+    assert.throws(() => root(directory), /worktrees.directory/);
+  }
+  assert.throws(() => worktreeRoot("not JSON", "/Users/me"), SyntaxError);
+});
+
 test("typed commands split like a shell", () => {
   assert.deepEqual(splitCommand(`claude --model haiku --append-system-prompt "be brief" ''`), ["claude", "--model", "haiku", "--append-system-prompt", "be brief", ""]);
 });
@@ -139,6 +158,20 @@ test("an agent that reads its argument as a folder gets the task with its flag",
   assert.deepEqual(agentWithTask(["opencode"], "hi"), { argv: ["opencode", "--prompt", "hi"], task: undefined });
   assert.deepEqual(agentWithTask(["/opt/bin/opencode", "--model", "x"], "hi"), { argv: ["/opt/bin/opencode", "--model", "x", "--prompt", "hi"], task: undefined });
   assert.deepEqual(agentWithTask(["opencode", "--prompt", "fixed"], "hi"), { argv: ["opencode", "--prompt", "fixed"], task: "hi" });
+});
+
+test("custom and saved Codex commands start independent sessions without losing model flags", () => {
+  const argv = ["codex", "--model", "model-x"];
+  assert.deepEqual(isolatedAgentArgv(argv), ["codex", "--no-daemon", "--model", "model-x"]);
+  assert.deepEqual(argv, ["codex", "--model", "model-x"]);
+  assert.deepEqual(agentWithTask(argv, "fix it"), { argv: ["codex", "--no-daemon", "--model", "model-x"], task: "fix it" });
+  assert.deepEqual(isolatedAgentArgv(["/opt/bin/codex", "--no-daemon"]), ["/opt/bin/codex", "--no-daemon"]);
+  assert.deepEqual(isolatedAgentArgv(["C:\\tools\\codex.exe", "--model", "x"]), ["C:\\tools\\codex.exe", "--no-daemon", "--model", "x"]);
+  assert.deepEqual(isolatedAgentArgv(["codex", "--", "--no-daemon"]), ["codex", "--no-daemon", "--", "--no-daemon"]);
+  for (const flag of ["--daemon", "--daemon=true", "--no-daemon=false"]) {
+    assert.throws(() => isolatedAgentArgv(["codex", flag]), /Remove the daemon option/);
+  }
+  assert.deepEqual(isolatedAgentArgv(["claude", "--model", "haiku"]), ["claude", "--model", "haiku"]);
 });
 
 test("fusion works on code only when every lane has a worktree and something changed", () => {
@@ -247,6 +280,28 @@ test("codex answers are the newest agent message of the last turn", () => {
   assert.equal(codexLastAnswer([said("hi"), answered("old"), said("again")].join("\n")), "");
   assert.equal(codexLastAnswer(JSON.stringify({ type: "session_meta", payload: { cwd: "/x" } })), null);
   assert.equal(codexLastAnswer('{"type":"event_msg","payload":{"type":"item_compl'), null);
+});
+
+test("legacy Codex events and model messages yield the final answer of the current turn", () => {
+  const event = (payload) => ({ type: "event_msg", payload });
+  const message = (role, text, phase) => ({ type: "response_item", payload: {
+    type: "message", role, phase, content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+  } });
+  const user = event({ type: "user_message", message: "task" });
+  const final = event({ type: "agent_message", message: "Done.", phase: "final_answer" });
+  const commentary = event({ type: "agent_message", message: "Let me check.", phase: "commentary" });
+  assert.equal(codexLastAnswer(jsonl(user, final)), "Done.");
+  assert.equal(codexLastAnswer(jsonl(user, commentary)), "");
+  assert.equal(codexLastAnswer(jsonl(user, final, commentary)), "Done.");
+  assert.equal(codexLastAnswer(jsonl(user, final, user)), "");
+  assert.equal(codexLastAnswer(jsonl(user, final, event({ type: "task_started" }))), "");
+  assert.equal(codexLastAnswer(jsonl(message("user", "task"), message("assistant", "Done.", "final_answer"))), "Done.");
+  assert.equal(codexLastAnswer(jsonl(message("user", "task"), message("assistant", "Checking.", "commentary"))), "");
+  assert.equal(codexLastAnswer(jsonl(message("user", "task"), message("assistant", "Done."), message("tool", "tool output"))), "Done.");
+  assert.equal(codexLastAnswer(jsonl(message("user", "task"), message("assistant", "old"), message("user", "new task"))), "");
+  assert.equal(codexLastAnswer(jsonl(event({ type: "agent_message", message: "Unphased legacy answer" }))), "Unphased legacy answer");
+  assert.equal(codexLastAnswer([said("task"), codexItem({ type: "AgentMessage", phase: "commentary", content: [{ type: "Text", text: "Checking" }] })].join("\n")), "");
+  assert.equal(codexLastAnswer(jsonl(user, { type: "response_item", payload: { type: "reasoning", content: [{ type: "text", text: "private" }] } })), "");
 });
 
 test("an opencode lane's session is the newest one in its folder since it started", () => {
