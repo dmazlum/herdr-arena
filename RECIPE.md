@@ -89,10 +89,15 @@ work is saved to git refs before their worktrees go.
 - **Launch.** ⌘↵ (Ctrl+Enter) or **Run (N)**, both checked the same way: not on another
   machine, a space and folder, a repo looked up, an agent, text in every variant, a fuse
   agent when Automatic. The run is saved, then its overview tab, then one lane at a time:
-  `git worktree add -b arena/<slug>/<agent>-<n> ~/.herdr/worktrees/<repo>/<branch with
+  `git worktree add -b arena/<slug>/<agent>-<n> <worktrees.directory>/<repo>/<branch with
   dashes> <base commit>`, then `tab.new` with the lane's folder, the agent's argv (wrapped
   as `sh -c 'set -e; <setup>; exec "$@"'` when there are setup commands) and the prompt as
-  its `task`. A folder inside the repo (`git rev-parse --show-prefix`, so symlinks don't
+  its `task`. The root comes from `worktrees.directory` in `appHome()/settings.json`,
+  defaulting to `~/.herdr/worktrees`, and is saved with the run for later lanes and fusions.
+  An invalid path stops the launch before a tab or worktree is created. Codex always gets
+  `--no-daemon`, including custom commands and choices saved by older Arena versions.
+  All tabs use `focus: false`; only the overview is selected at the end.
+  A folder inside the repo (`git rev-parse --show-prefix`, so symlinks don't
   matter) runs in the same folder of each worktree; one missing from the base commit runs
   at the top, with a notice. A lane that fails removes its empty worktree; the others
   start. If none start, the run and its tab are taken back and the launcher stays open with
@@ -106,7 +111,12 @@ work is saved to git refs before their worktrees go.
     the session and cwd, and the tail of `~/.claude/projects/<cwd, non-alphanumerics as
     "-">/<session>.jsonl` the newest text message of the last turn (found by session id if
     that folder isn't there). The path is kept, so the answer stays after the agent quits.
-    Other agents: the end of `hc read`, marked *screen*.
+    Codex: the newest rollout started in its folder since launch, reading current
+    `item_completed` events or legacy `user_message`/`agent_message` and `response_item`
+    messages; explicit commentary is excluded. OpenCode: the newest session in its folder,
+    exported with `opencode session export`. Codex and OpenCode sharing a folder with a
+    same-agent lane cannot be identified reliably. Missing records and other agents fall
+    back to the end of `hc read`, marked *screen*.
   - Changes: a copy of the worktree's index (its stat cache spares hashing every file),
     `git add -A` into it, `write-tree`, then `git diff --numstat <start> <tree>`. Untracked
     files count; the real index is never touched.
@@ -115,10 +125,17 @@ work is saved to git refs before their worktrees go.
   Launcher: Esc closes an open list first, then the dialog. Diff: Esc or `q` closes.
 - **Keep this** turns the bar into *Keep <name>? The other N runs are archived and their
   worktrees removed. Their work stays recoverable.* with **Cancel** and **Keep and clean
-  up**. Every other member's tab is closed at once and each agent awaited (herdr-core must
-  say it ended; 8s at most, else it is left alone). Then, one by one, its worktree is saved
+  up**. Before closing, `hc ls --all --json` records each lane's terminal family. Every
+  other member's tab is closed at once and the families are awaited (8s at most).
+  Descendants are checked again after closing, including helpers with `--outlive-parent`;
+  their ids are kept on the member for retries after a parent disappears. A live local
+  terminal whose starting or foreground cwd is in the checkout also blocks removal.
+  An unreadable inventory leaves the checkout in place. Arena never kills surviving
+  helpers; the notice lists them so the person can stop them and retry.
+  Then, one by one, an ended lane's worktree is saved
   (`commit-tree` of that tree onto its HEAD, at `refs/herdr-arena/runs/<run>/<lane>/
-  archive-<time>`), removed with `--force`, and its branch deleted. A worktree someone
+  archive-<time>`), checked for live terminals again, removed with `--force`, and its branch
+  deleted. A worktree someone
   already deleted is pruned from git; its branch stays. The kept tab takes the run's title,
   the run is forgotten and the overview closes. A member that fails stays as it was, named
   in a notice.
@@ -165,13 +182,15 @@ work is saved to git refs before their worktrees go.
 - `actions.js` makes tabs through `herdr-app do tab.new <json>`, which answers with the tab
   and terminal it made (`run()` returns nothing). Lane ids come from a counter on the run,
   never reused.
-- `lib/` is plain JavaScript with no Herdr imports, tested by `node --test`: lane status and
+- `lib/` is plain JavaScript with no Herdr imports, tested by `node --test`: cleanup and
+  terminal-family checks, worktree settings, lane status and
   read retries, names, argv and command parsing, the fusion prompts, transcript parsing, the
-  diff rows and the git steps.
+  diff rows and the git steps. Host integration tests import the real actions and store
+  with a test-only `herdr` module; cleanup tests use real temporary git worktrees.
 - `ui.js` draws buttons, status glyphs, agent icons (the app's program table: `svg` when
   `tint`, else `image`), chips, checkboxes and radio cards. No art of its own.
 - herdr calls: `terminals()`, `agents()`, `spaces()`, `panes()`, `focused()`,
-  `knownAgents()`, `exec`, `hc`, `readTextFile`, `openOverlay`, `closeOverlay`, `notify`,
+  `knownAgents()`, `exec`, `hc`, `home`, `appHome`, `readTextFile`, `openOverlay`, `closeOverlay`, `notify`,
   `shared`, `setShared`, and `run("tab.select" | "tab.close" | "tab.rename" | "pane.focus")`.
 - Programs it runs: `git`, `env`, `cp`, `mktemp`, `rm`, `test`, `find`, `tail`, `sleep`,
   `hc` and `herdr-app`.
@@ -179,7 +198,8 @@ work is saved to git refs before their worktrees go.
 ## Watch out
 
 - It reaches outside its folder: it creates worktrees and branches in your repo, writes
-  `~/.herdr/worktrees`, reads `~/.claude`, and starts agents. It never deletes snapshot refs.
+  to the configured worktree root, reads agent session records, and starts agents. It never
+  deletes snapshot refs.
 - `line_height(n)` takes a multiplier: `line_height(17)` pushes card text out of sight.
 - `⚔` isn't in the UI font: tab names are plain text.
 - A mod copy in an overlay ends with the overlay, its tasks with it; a pane's copy starts
@@ -190,17 +210,17 @@ work is saved to git refs before their worktrees go.
 - Claude Code can report `done` before its last answer reaches the transcript, so a read
   needs retries.
 - `git checkout <snapshot> -- .` keeps files an attempt deleted; restore with `:/`.
-- `exec` stops a program after 30s: setup commands run in the lane's terminal, not in the
-  mod.
+- `exec` defaults to 30s; Arena gives git calls 600,000ms (ten minutes). Setup commands run
+  in the lane's terminal, not in the mod.
 - `setShared(key, null)` keeps the key: keep per-run data inside one key.
-- Lanes run on this computer only. Answers are read for Claude Code; other agents give their
-  screen.
+- Lanes run on this computer only. Claude Code, Codex and OpenCode use their records when
+  identifiable; other agents give their screen.
 
 ## Done when
 
 - `herdr-app check ~/.config/herdr-app/mods/arena` passes.
 - `mod.open:arena` in a git repo, two agents, **Run (2)**: two worktrees under
-  `~/.herdr/worktrees/<repo>/`, an **Arena · *title*** tab and a tab per lane, the overview
+  `<worktrees.directory>/<repo>/`, an **Arena · *title*** tab and a tab per lane, the overview
   shown.
 - With a `sleep 6` setup command, the cards read *Not started* until the agents start.
 - When both finish, each card shows its answer, `+N −M · K files` and a time.

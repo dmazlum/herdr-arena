@@ -3,15 +3,17 @@
 // it made (a mod's `run()` returns nothing), so a lane always knows its
 // terminal and tab.
 
-import { exec, hc, home, readTextFile, run, terminals, agents, notify } from "herdr";
+import { exec, hc, home, appHome, readTextFile, run, terminals, agents, notify } from "herdr";
 import { getRun, saveRun, updateRun, updateMember, dropRun } from "./store.js";
 import * as G from "./lib/git.js";
 import { agentWithTask, laneArgv, laneBranch, laneLabel, nextIndex, nextMemberId, slugify, worktreePath } from "./lib/names.js";
 import { lastAnswer, claudeProjectDir, screenTail, codexLastAnswer, codexSessionMeta, opencodeSessionFor, opencodeLastAnswer } from "./lib/transcript.js";
 import { answersPrompt, codePrompt, fusionModeFor, mightInlineDiffs, diffsFit, utf8Length, MAX_TASK_BYTES } from "./lib/fusion.js";
+import { worktreeRoot } from "./lib/config.js";
+import { cleanupMembers } from "./lib/cleanup.js";
 
-/** Lane checkouts go next to the worktree mod's: ~/.herdr/worktrees/<repo>/<branch with dashes>. */
-export const WORKTREE_ROOT = () => `${home()}/.herdr/worktrees`;
+/** The same preference as Herdr's worktree mod; persisted on each new run. */
+export const WORKTREE_ROOT = async () => worktreeRoot(await readTextFile(`${appHome()}/settings.json`), home());
 /** The most lanes one launch starts: more would starve the machine. */
 export const MAX_LANES = 5;
 
@@ -52,7 +54,7 @@ const inside = (r) => (r.prefix ? `/${r.prefix.replace(/\/$/, "")}` : "");
 async function startMember(r, member, task, { checkout, start, branch, root = false }) {
   let dir = r.folder, worktree = null;
   if (checkout) {
-    worktree = worktreePath(WORKTREE_ROOT(), r.repo.name, branch);
+    worktree = worktreePath(r.worktreeRoot ?? await WORKTREE_ROOT(), r.repo.name, branch);
     // Never take over a branch someone (or an earlier lane) already has.
     if (await G.branchExists(exec, r.repo, branch)) throw new Error(`Branch ${branch} already exists.`);
     await G.addWorktree(exec, r.repo, worktree, branch, start);
@@ -65,6 +67,7 @@ async function startMember(r, member, task, { checkout, start, branch, root = fa
     made = await appDo("tab.new", {
       name: tabName(r, member),
       space: r.space,
+      focus: false,
       folder: dir,
       argv: laneArgv(agent.argv, checkout ? r.setup : []),
       ...(agent.task === undefined ? {} : { task: agent.task }),
@@ -84,6 +87,7 @@ async function startMember(r, member, task, { checkout, start, branch, root = fa
  * Lanes that fail to start are counted; the others still launch.
  */
 export async function launch(spec) {
+  const root = spec.isolate ? await WORKTREE_ROOT() : null;
   const id = `r${Date.now().toString(36)}`;
   const baseCommit = spec.isolate ? (await G.git(exec, spec.repo.top, ["rev-parse", "--verify", `${spec.base}^{commit}`])).out : null;
   if (spec.isolate && !baseCommit) throw new Error(`${spec.base} has no commit to start from.`);
@@ -105,6 +109,7 @@ export async function launch(spec) {
     isolate: spec.isolate,
     base: spec.base,
     baseCommit,
+    worktreeRoot: root,
     setup: spec.setup,
     variants: spec.variants.map(({ label, prompt }) => ({ label, prompt })),
     autoFusion: spec.autoFusion ?? null,
@@ -120,7 +125,7 @@ export async function launch(spec) {
   });
   let overview;
   try {
-    overview = await appDo("tab.new", { name: overviewName(r.title), space: r.space, mod: "arena", props: { run: id } });
+    overview = await appDo("tab.new", { name: overviewName(r.title), space: r.space, mod: "arena", props: { run: id }, focus: false });
   } catch (error) {
     // Nothing was started yet: leave no record behind.
     dropRun(id);
@@ -334,24 +339,6 @@ export const laneDiffText = (member) => G.laneDiff(exec, member.worktree, member
 // ---- leaving a run -------------------------------------------------------
 
 /**
- * Waits until a terminal has ended or is gone, up to `ms`. Only herdr-core
- * saying so counts: a failed or unreadable answer is asked again, never taken
- * for "ended", because removal follows.
- */
-async function ended(address, ms = 8000) {
-  const until = Date.now() + ms;
-  for (;;) {
-    const got = await hc(["get", address, "--json"]).catch(() => null);
-    let answer = null;
-    try { answer = JSON.parse(got?.stdout || "null"); } catch { /* asked again below */ }
-    if (answer?.error?.kind === "not_found") return true;
-    if (got?.code === 0 && answer?.state && answer.state !== "live") return true;
-    if (Date.now() > until) return false;
-    await exec("sleep", ["0.25"]);
-  }
-}
-
-/**
  * Puts members away: close all their tabs at once and wait for every agent
  * to end, so nothing writes to a checkout any more; then, one by one,
  * snapshot each checkout into a private ref, and only then remove it and its
@@ -362,24 +349,11 @@ async function ended(address, ms = 8000) {
  * @returns {Promise<{ member: any, error: string }[]>}
  */
 async function putAway(r, members) {
-  for (const member of members) if (member.tab) run("tab.close", { id: member.tab, confirmed: true });
-  const gone = await Promise.all(members.map((m) => (m.terminal ? ended(m.terminal) : true)));
-  const failures = [];
-  for (const [i, member] of members.entries()) {
-    try {
-      if (!gone[i]) throw new Error("Its agent is still running; its worktree was left as it was.");
-      if (member.worktree) {
-        if (await G.isCheckout(exec, member.worktree)) {
-          await G.snapshot(exec, member.worktree, G.snapshotRef(r.id, member.id, "archive"));
-          await G.removeWorktree(exec, r.repo, member.worktree, member.branch);
-        } else {
-          await G.git(exec, r.repo.main, ["worktree", "prune"]);
-        }
-      }
-      updateRun(r.id, (next) => { next.members = next.members.filter((m) => m.id !== member.id); });
-    } catch (error) { failures.push({ member, error: String(error?.message ?? error) }); }
-  }
-  return failures;
+  return cleanupMembers(exec, hc, r, members, {
+    close: (member) => run("tab.close", { id: member.tab, confirmed: true }),
+    remember: (member, ids) => updateMember(r.id, member.id, (m) => { m.cleanupTerminals = ids; }),
+    forget: (member) => updateRun(r.id, (next) => { next.members = next.members.filter((m) => m.id !== member.id); }),
+  });
 }
 
 /** A run with one member left is no longer a run: its tab gets the run's title. */

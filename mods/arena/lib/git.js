@@ -7,6 +7,8 @@
 // ignored) files, and the real index, HEAD and branch are never touched.
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
+/** Large checkouts and snapshots may take longer than exec's 30-second default. */
+export const GIT_TIMEOUT_MS = 600_000;
 export const SNAPSHOT_IDENTITY = [
   "GIT_AUTHOR_NAME=Herdr Arena", "GIT_AUTHOR_EMAIL=arena@herdr.invalid",
   "GIT_COMMITTER_NAME=Herdr Arena", "GIT_COMMITTER_EMAIL=arena@herdr.invalid",
@@ -25,7 +27,8 @@ export const isCheckout = async (exec, dir) => (await exec("test", ["-d", dir]).
   && (await git(exec, dir, ["rev-parse", "--is-inside-work-tree"])).out === "true";
 
 export async function git(exec, cwd, args, env = []) {
-  const r = env.length ? await exec("env", [...env, "git", ...args], { cwd }) : await exec("git", args, { cwd });
+  const options = { cwd, timeout: GIT_TIMEOUT_MS };
+  const r = env.length ? await exec("env", [...env, "git", ...args], options) : await exec("git", args, options);
   return { ok: r.code === 0, out: (r.stdout ?? "").trim(), err: (r.stderr || r.stdout || "").trim() };
 }
 

@@ -8,9 +8,10 @@ parts into one result.
 
 ![Arena](preview.png)
 
-Requires the **Herdr desktop app 0.1.9+** and **git**. Any agent in Herdr's program list
-works; answers are read from the transcript for **Claude Code** and from the screen for the
-others.
+Requires the **Herdr desktop app 0.1.16+** and **git**. Any agent in Herdr's program list
+works; answers are read from the records of **Claude Code**, **Codex** and **OpenCode**
+when their session can be identified, and from the screen otherwise. Codex lanes use
+`--no-daemon` and need Codex 0.156 or newer, as Herdr's own launcher does.
 
 ## Features
 
@@ -24,7 +25,9 @@ others.
   and how long it took. Lanes waiting for you are counted first, since the run can't finish
   until you answer them.
 - **Keep this.** Keep one lane; the others are snapshotted into a git ref, then their tabs,
-  worktrees and branches are removed. Their work stays recoverable.
+  worktrees and branches are removed. Their work stays recoverable. If a helper or another
+  terminal still uses a checkout, Arena keeps it and tells you which terminals to stop
+  before retrying cleanup.
 - **Fuse results.** Pick the finished lanes and an agent to judge them. When the lanes
   changed code, the judge gets its own worktree at their starting commit and reads each
   attempt from git; otherwise it combines their final answers. Fusion can also run by itself
@@ -91,8 +94,11 @@ A run is a few tabs in the shown space:
   terminal in its worktree. Herdr's agents list, attention and notifications work as usual.
 - ***title* · Fusion · *agent*** — the fused result, shown first in the overview.
 
-Checkouts go next to Herdr's own worktrees, in `~/.herdr/worktrees/<repo>/`, on branches
-named `arena/<slug>/<agent>-<n>`. Every snapshot gets its own ref, named for why and when
+Checkouts follow Herdr's `worktrees.directory` setting in `settings.json`, defaulting to
+`~/.herdr/worktrees/<repo>/`, on branches named `arena/<slug>/<agent>-<n>`. Use an absolute
+path or one starting with `~/`. Each new run keeps its chosen root for later lanes and
+fusions, even if you change that setting. Tabs open in the background; the overview is
+shown once the launch finishes. Every snapshot gets its own ref, named for why and when
 it was taken: `refs/herdr-arena/runs/<run>/<lane>/archive-<time>` when a lane is put away,
 `…/fusion-<time>` when a fusion reads it.
 
@@ -124,18 +130,21 @@ A blue dot means the lane finished while you weren't looking.
 ## Limits
 
 - Lanes run on this computer. A space on another machine shows a notice.
-- Fusion and the card answers read Claude Code's transcript. Other agents give the end of
-  their screen, which is marked as such.
+- Codex and OpenCode lanes sharing a folder with another lane of the same agent fall back
+  to the screen because their sessions cannot be distinguished reliably. Screen reads are
+  marked as such. Codex reads support both legacy and current rollout formats.
 - Herdr starts an agent with the task as its last argument. Agents that don't take a first
   message that way start empty; paste the task yourself.
 - Worktrees isolate the repository only, not databases, ports or other shared services.
+- Git operations have up to ten minutes for large checkouts and snapshots. Setup commands
+  run in each lane's terminal, so they have no mod execution timeout.
 
 [`RECIPE.md`](RECIPE.md) describes the mod in detail.
 
 ## Development
 
 ```sh
-npm test    # the lane, naming, fusion, transcript and git logic, with node --test
+npm test    # Node 20.6+: unit, host-integration and real git/worktree cleanup tests
 ```
 
 The UI is checked in Herdr: `herdr-app check`, then `herdr-app shot` while a run is open.

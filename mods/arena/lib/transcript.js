@@ -78,18 +78,32 @@ export function codexSessionMeta(firstLine) {
  */
 export function codexLastAnswer(jsonl) {
   let seen = false, answer = "";
+  const textOf = (content) => (Array.isArray(content) ? content : [])
+    .filter((b) => ["Text", "text", "output_text"].includes(b?.type) && typeof b.text === "string")
+    .map((b) => b.text).join("\n\n").trim();
+  const take = (role, text, phase) => {
+    if (role === "user") { seen = true; answer = ""; }
+    // Explicit commentary is not a final answer. Older records have no phase.
+    else if (role === "assistant" && phase !== "commentary") {
+      seen = true;
+      if (typeof text === "string" && text.trim()) answer = text.trim();
+    }
+  };
   for (const line of String(jsonl ?? "").split("\n")) {
     if (!line.trim()) continue;
     const record = parse(line);
     const payload = record?.type === "event_msg" ? record.payload : null;
-    if (payload?.type !== "item_completed") continue;
-    const item = payload.item;
-    if (item?.type === "UserMessage") { seen = true; answer = ""; }
-    else if (item?.type === "AgentMessage") {
-      seen = true;
-      const text = (Array.isArray(item.content) ? item.content : [])
-        .filter((block) => typeof block?.text === "string").map((block) => block.text).join("\n\n").trim();
-      if (text) answer = text;
+    if (payload?.type === "item_completed") {
+      const item = payload.item;
+      if (item?.type === "UserMessage") take("user");
+      else if (item?.type === "AgentMessage") take("assistant", textOf(item.content), item.phase);
+    } else if (payload?.type === "user_message") take("user");
+    else if (payload?.type === "agent_message") take("assistant", payload.message, payload.phase);
+    else if (["task_started", "turn_started"].includes(payload?.type)) take("user");
+    // Legacy rollouts also store the model messages as response_item records.
+    else if (record?.type === "response_item" && record.payload?.type === "message") {
+      const message = record.payload;
+      take(message.role, textOf(message.content), message.phase);
     }
   }
   return seen ? answer : null;

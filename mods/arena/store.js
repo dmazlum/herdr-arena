@@ -3,11 +3,11 @@
 // when it changes.
 //
 // run: { id, title, slug, created, space, folder, repo: { top, main, name } | null,
-//        isolate, base, baseCommit, setup: string[], variants: { label, prompt }[],
+//        isolate, base, baseCommit, worktreeRoot, setup: string[], variants: { label, prompt }[],
 //        autoFusion: agent | null, autoFused, judge: agent | null, overviewTab,
 //        members: member[] }
 // member: { id, role: "run" | "fusion", variant, index, agent: { key, name, run, icon, tint },
-//           terminal, tab, dir, worktree, branch, start, created, endedAt, claude }
+//           terminal, tab, dir, worktree, branch, start, created, endedAt, claude, cleanupTerminals? }
 
 import { shared, setShared } from "herdr";
 
